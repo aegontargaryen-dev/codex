@@ -1700,6 +1700,30 @@ pub struct CompactedItem {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replacement_history: Option<Vec<ResponseItem>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<CompactionMetadata>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, JsonSchema, TS)]
+pub struct CompactionMetadata {
+    pub version: u8,
+    pub source: CompactionSource,
+    pub strategy: String,
+    pub pre_tokens: i64,
+    pub post_tokens: i64,
+    pub gain_tokens: i64,
+    pub compression_ratio: f32,
+    pub preflight_trimmed_items: u32,
+    pub assistant_signal_items: u32,
+    pub validation_passed: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionSource {
+    Local,
+    Remote,
+    RemoteFallbackLocal,
 }
 
 impl From<CompactedItem> for ResponseItem {

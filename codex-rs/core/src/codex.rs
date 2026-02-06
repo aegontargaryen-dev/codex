@@ -373,6 +373,7 @@ impl Codex {
             personality: config.personality,
             base_instructions,
             compact_prompt: config.compact_prompt.clone(),
+            compaction_config: config.compaction.clone(),
             approval_policy: config.approval_policy.clone(),
             sandbox_policy: config.sandbox_policy.clone(),
             windows_sandbox_level: WindowsSandboxLevel::from_config(&config),
@@ -519,6 +520,7 @@ pub(crate) struct TurnContext {
     pub(crate) cwd: PathBuf,
     pub(crate) developer_instructions: Option<String>,
     pub(crate) compact_prompt: Option<String>,
+    pub(crate) compaction_config: crate::config::CompactionConfig,
     pub(crate) user_instructions: Option<String>,
     pub(crate) collaboration_mode: CollaborationMode,
     pub(crate) personality: Option<Personality>,
@@ -611,6 +613,7 @@ pub(crate) struct SessionConfiguration {
 
     /// Compact prompt override.
     compact_prompt: Option<String>,
+    compaction_config: crate::config::CompactionConfig,
 
     /// When to escalate for approval for execution
     approval_policy: Constrained<AskForApproval>,
@@ -810,6 +813,7 @@ impl Session {
             cwd,
             developer_instructions: session_configuration.developer_instructions.clone(),
             compact_prompt: session_configuration.compact_prompt.clone(),
+            compaction_config: session_configuration.compaction_config.clone(),
             user_instructions: session_configuration.user_instructions.clone(),
             collaboration_mode: session_configuration.collaboration_mode.clone(),
             personality: session_configuration.personality,
@@ -1165,9 +1169,43 @@ impl Session {
         format!("auto-compact-{id}")
     }
 
-    async fn get_total_token_usage(&self) -> i64 {
+    pub(crate) async fn get_total_token_usage(&self) -> i64 {
         let state = self.state.lock().await;
         state.get_total_token_usage(state.server_reasoning_included())
+    }
+
+    pub(crate) async fn begin_turn_compaction_state(&self, turn_id: &str) {
+        let mut state = self.state.lock().await;
+        state.begin_turn_for_compaction(turn_id);
+    }
+
+    pub(crate) async fn can_run_auto_compaction(
+        &self,
+        turn_id: &str,
+        total_tokens: i64,
+        auto_compact_limit: i64,
+        cfg: &crate::config::CompactionConfig,
+    ) -> bool {
+        let state = self.state.lock().await;
+        state.can_auto_compact_now(
+            turn_id,
+            total_tokens,
+            auto_compact_limit,
+            cfg.low_watermark_ratio,
+            cfg.cooldown_turns,
+            cfg.max_compactions_per_turn,
+            cfg.min_gain_tokens,
+        )
+    }
+
+    pub(crate) async fn note_auto_compaction_attempt(&self, pre_tokens: i64) {
+        let mut state = self.state.lock().await;
+        state.note_auto_compaction_attempt(pre_tokens);
+    }
+
+    pub(crate) async fn note_auto_compaction_result(&self, post_tokens: i64) {
+        let mut state = self.state.lock().await;
+        state.note_auto_compaction_result(post_tokens);
     }
 
     async fn get_estimated_token_count(&self, turn_context: &TurnContext) -> Option<i64> {
@@ -3515,6 +3553,7 @@ async fn spawn_review_thread(
         developer_instructions: None,
         user_instructions: None,
         compact_prompt: parent_turn_context.compact_prompt.clone(),
+        compaction_config: parent_turn_context.compaction_config.clone(),
         collaboration_mode: parent_turn_context.collaboration_mode.clone(),
         personality: parent_turn_context.personality,
         approval_policy: parent_turn_context.approval_policy,
@@ -3629,14 +3668,29 @@ pub(crate) async fn run_turn(
     let model_info = turn_context.model_info.clone();
     let auto_compact_limit = model_info.auto_compact_token_limit().unwrap_or(i64::MAX);
     let total_usage_tokens = sess.get_total_token_usage().await;
+    let compaction_cfg = &turn_context.compaction_config;
+    sess.begin_turn_compaction_state(&turn_context.sub_id).await;
 
     let event = EventMsg::TurnStarted(TurnStartedEvent {
         model_context_window: turn_context.model_context_window(),
         collaboration_mode_kind: turn_context.collaboration_mode.mode,
     });
     sess.send_event(&turn_context, event).await;
-    if total_usage_tokens >= auto_compact_limit {
+    if total_usage_tokens >= auto_compact_limit
+        && (!compaction_cfg.enabled_v2
+            || sess
+                .can_run_auto_compaction(
+                    &turn_context.sub_id,
+                    total_usage_tokens,
+                    auto_compact_limit,
+                    compaction_cfg,
+                )
+                .await)
+    {
+        sess.note_auto_compaction_attempt(total_usage_tokens).await;
         run_auto_compact(&sess, &turn_context).await;
+        let post_tokens = sess.get_total_token_usage().await;
+        sess.note_auto_compaction_result(post_tokens).await;
     }
 
     let skills_outcome = Some(
@@ -3817,8 +3871,23 @@ pub(crate) async fn run_turn(
                 );
 
                 // as long as compaction works well in getting us way below the token limit, we shouldn't worry about being in an infinite loop.
-                if token_limit_reached && needs_follow_up {
+                let can_auto_compact = if compaction_cfg.enabled_v2 {
+                    sess.can_run_auto_compaction(
+                        &turn_context.sub_id,
+                        total_usage_tokens,
+                        auto_compact_limit,
+                        compaction_cfg,
+                    )
+                    .await
+                } else {
+                    true
+                };
+
+                if token_limit_reached && needs_follow_up && can_auto_compact {
+                    sess.note_auto_compaction_attempt(total_usage_tokens).await;
                     run_auto_compact(&sess, &turn_context).await;
+                    let post_tokens = sess.get_total_token_usage().await;
+                    sess.note_auto_compaction_result(post_tokens).await;
                     continue;
                 }
 
@@ -5383,6 +5452,7 @@ mod tests {
                 .clone()
                 .unwrap_or_else(|| model_info.get_model_instructions(config.personality)),
             compact_prompt: config.compact_prompt.clone(),
+            compaction_config: config.compaction.clone(),
             approval_policy: config.approval_policy.clone(),
             sandbox_policy: config.sandbox_policy.clone(),
             windows_sandbox_level: WindowsSandboxLevel::from_config(&config),
@@ -5466,6 +5536,7 @@ mod tests {
                 .clone()
                 .unwrap_or_else(|| model_info.get_model_instructions(config.personality)),
             compact_prompt: config.compact_prompt.clone(),
+            compaction_config: config.compaction.clone(),
             approval_policy: config.approval_policy.clone(),
             sandbox_policy: config.sandbox_policy.clone(),
             windows_sandbox_level: WindowsSandboxLevel::from_config(&config),
@@ -5739,6 +5810,7 @@ mod tests {
                 .clone()
                 .unwrap_or_else(|| model_info.get_model_instructions(config.personality)),
             compact_prompt: config.compact_prompt.clone(),
+            compaction_config: config.compaction.clone(),
             approval_policy: config.approval_policy.clone(),
             sandbox_policy: config.sandbox_policy.clone(),
             windows_sandbox_level: WindowsSandboxLevel::from_config(&config),
@@ -5869,6 +5941,7 @@ mod tests {
                 .clone()
                 .unwrap_or_else(|| model_info.get_model_instructions(config.personality)),
             compact_prompt: config.compact_prompt.clone(),
+            compaction_config: config.compaction.clone(),
             approval_policy: config.approval_policy.clone(),
             sandbox_policy: config.sandbox_policy.clone(),
             windows_sandbox_level: WindowsSandboxLevel::from_config(&config),
@@ -6429,6 +6502,7 @@ mod tests {
         rollout_items.push(RolloutItem::Compacted(CompactedItem {
             message: summary1.to_string(),
             replacement_history: None,
+            metadata: None,
         }));
 
         let user2 = ResponseItem::Message {
@@ -6467,6 +6541,7 @@ mod tests {
         rollout_items.push(RolloutItem::Compacted(CompactedItem {
             message: summary2.to_string(),
             replacement_history: None,
+            metadata: None,
         }));
 
         let user3 = ResponseItem::Message {

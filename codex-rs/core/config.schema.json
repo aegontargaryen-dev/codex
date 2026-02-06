@@ -121,6 +121,76 @@
         }
       ]
     },
+    "CompactionConfig": {
+      "properties": {
+        "cooldown_turns": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "enabled_v2": {
+          "type": "boolean"
+        },
+        "low_watermark_ratio": {
+          "format": "float",
+          "type": "number"
+        },
+        "max_assistant_signal_tokens": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "max_compactions_per_turn": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "max_recent_user_tokens": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "min_gain_tokens": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "preflight_trim_enabled": {
+          "type": "boolean"
+        },
+        "remote_fallback_to_local": {
+          "type": "boolean"
+        },
+        "strategy": {
+          "$ref": "#/definitions/CompactionStrategy"
+        },
+        "target_post_compact_ratio": {
+          "format": "float",
+          "type": "number"
+        }
+      },
+      "required": [
+        "cooldown_turns",
+        "enabled_v2",
+        "low_watermark_ratio",
+        "max_assistant_signal_tokens",
+        "max_compactions_per_turn",
+        "max_recent_user_tokens",
+        "min_gain_tokens",
+        "preflight_trim_enabled",
+        "remote_fallback_to_local",
+        "strategy",
+        "target_post_compact_ratio"
+      ],
+      "type": "object"
+    },
+    "CompactionStrategy": {
+      "enum": [
+        "quality_first",
+        "latency_first",
+        "cost_first"
+      ],
+      "type": "string"
+    },
     "ConfigProfile": {
       "additionalProperties": false,
       "description": "Collection of common configuration options that a user can define as a unit in `config.toml`.",
@@ -1154,6 +1224,14 @@
     "compact_prompt": {
       "description": "Compact prompt used for history compaction.",
       "type": "string"
+    },
+    "compaction": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/CompactionConfig"
+        }
+      ],
+      "description": "Advanced controls for compaction behavior."
     },
     "developer_instructions": {
       "default": null,

@@ -131,6 +131,8 @@ pub struct Config {
 
     /// Token usage threshold triggering auto-compaction of conversation history.
     pub model_auto_compact_token_limit: Option<i64>,
+    /// Advanced controls for compaction behavior.
+    pub compaction: CompactionConfig,
 
     /// Key into the model_providers map that specifies which provider to use.
     pub model_provider_id: String,
@@ -375,6 +377,53 @@ pub struct Config {
 
     /// OTEL configuration (exporter type, endpoint, headers, etc.).
     pub otel: crate::config::types::OtelConfig,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub struct CompactionConfig {
+    pub enabled_v2: bool,
+    pub strategy: CompactionStrategy,
+    pub target_post_compact_ratio: f32,
+    pub low_watermark_ratio: f32,
+    pub cooldown_turns: u32,
+    pub max_compactions_per_turn: u32,
+    pub min_gain_tokens: i64,
+    pub max_recent_user_tokens: usize,
+    pub max_assistant_signal_tokens: usize,
+    pub preflight_trim_enabled: bool,
+    pub remote_fallback_to_local: bool,
+}
+
+fn is_default_compaction_config(value: &CompactionConfig) -> bool {
+    value == &CompactionConfig::default()
+}
+
+impl Default for CompactionConfig {
+    fn default() -> Self {
+        Self {
+            enabled_v2: false,
+            strategy: CompactionStrategy::QualityFirst,
+            target_post_compact_ratio: 0.35,
+            low_watermark_ratio: 0.70,
+            cooldown_turns: 2,
+            max_compactions_per_turn: 2,
+            min_gain_tokens: 1_500,
+            max_recent_user_tokens: 20_000,
+            max_assistant_signal_tokens: 8_000,
+            preflight_trim_enabled: true,
+            remote_fallback_to_local: true,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionStrategy {
+    #[default]
+    QualityFirst,
+    LatencyFirst,
+    CostFirst,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -851,6 +900,9 @@ pub struct ConfigToml {
 
     /// Token usage threshold triggering auto-compaction of conversation history.
     pub model_auto_compact_token_limit: Option<i64>,
+    /// Advanced controls for compaction behavior.
+    #[serde(default, skip_serializing_if = "is_default_compaction_config")]
+    pub compaction: CompactionConfig,
 
     /// Default approval policy for executing commands.
     pub approval_policy: Option<AskForApproval>,
@@ -1603,6 +1655,39 @@ impl Config {
         let compact_prompt = compact_prompt.or(file_compact_prompt);
 
         let review_model = override_review_model.or(cfg.review_model);
+        let mut compaction = cfg.compaction;
+        if !(0.0 < compaction.target_post_compact_ratio
+            && compaction.target_post_compact_ratio <= 1.0)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "compaction.target_post_compact_ratio must be > 0 and <= 1",
+            ));
+        }
+        if !(0.0 < compaction.low_watermark_ratio && compaction.low_watermark_ratio < 1.0) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "compaction.low_watermark_ratio must be > 0 and < 1",
+            ));
+        }
+        if compaction.max_compactions_per_turn == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "compaction.max_compactions_per_turn must be >= 1",
+            ));
+        }
+        if compaction.min_gain_tokens < 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "compaction.min_gain_tokens must be >= 0",
+            ));
+        }
+        if compaction.max_recent_user_tokens == 0 {
+            compaction.max_recent_user_tokens = 1;
+        }
+        if compaction.max_assistant_signal_tokens == 0 {
+            compaction.max_assistant_signal_tokens = 1;
+        }
 
         let check_for_update_on_startup = cfg.check_for_update_on_startup.unwrap_or(true);
 
@@ -1647,6 +1732,7 @@ impl Config {
             review_model,
             model_context_window: cfg.model_context_window,
             model_auto_compact_token_limit: cfg.model_auto_compact_token_limit,
+            compaction,
             model_provider_id,
             model_provider,
             cwd: resolved_cwd,
@@ -3877,6 +3963,7 @@ model_verbosity = "high"
                 review_model: None,
                 model_context_window: None,
                 model_auto_compact_token_limit: None,
+                compaction: CompactionConfig::default(),
                 model_provider_id: "openai".to_string(),
                 model_provider: fixture.openai_provider.clone(),
                 approval_policy: Constrained::allow_any(AskForApproval::Never),
@@ -3965,6 +4052,7 @@ model_verbosity = "high"
             review_model: None,
             model_context_window: None,
             model_auto_compact_token_limit: None,
+            compaction: CompactionConfig::default(),
             model_provider_id: "openai-custom".to_string(),
             model_provider: fixture.openai_custom_provider.clone(),
             approval_policy: Constrained::allow_any(AskForApproval::UnlessTrusted),
@@ -4068,6 +4156,7 @@ model_verbosity = "high"
             review_model: None,
             model_context_window: None,
             model_auto_compact_token_limit: None,
+            compaction: CompactionConfig::default(),
             model_provider_id: "openai".to_string(),
             model_provider: fixture.openai_provider.clone(),
             approval_policy: Constrained::allow_any(AskForApproval::OnFailure),
@@ -4157,6 +4246,7 @@ model_verbosity = "high"
             review_model: None,
             model_context_window: None,
             model_auto_compact_token_limit: None,
+            compaction: CompactionConfig::default(),
             model_provider_id: "openai".to_string(),
             model_provider: fixture.openai_provider.clone(),
             approval_policy: Constrained::allow_any(AskForApproval::OnFailure),

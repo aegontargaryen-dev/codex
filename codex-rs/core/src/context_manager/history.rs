@@ -109,16 +109,18 @@ impl ContextManager {
         Some(base_tokens.saturating_add(items_tokens))
     }
 
-    pub(crate) fn remove_first_item(&mut self) {
-        if !self.items.is_empty() {
-            // Remove the oldest item (front of the list). Items are ordered from
-            // oldest → newest, so index 0 is the first entry recorded.
-            let removed = self.items.remove(0);
-            // If the removed item participates in a call/output pair, also remove
-            // its corresponding counterpart to keep the invariants intact without
-            // running a full normalization pass.
-            normalize::remove_corresponding_for(&mut self.items, &removed);
+    pub(crate) fn remove_first_item(&mut self) -> bool {
+        if self.items.is_empty() {
+            return false;
         }
+        // Remove the oldest item (front of the list). Items are ordered from
+        // oldest → newest, so index 0 is the first entry recorded.
+        let removed = self.items.remove(0);
+        // If the removed item participates in a call/output pair, also remove
+        // its corresponding counterpart to keep the invariants intact without
+        // running a full normalization pass.
+        normalize::remove_corresponding_for(&mut self.items, &removed);
+        true
     }
 
     pub(crate) fn remove_last_item(&mut self) -> bool {

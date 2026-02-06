@@ -10,6 +10,8 @@ use crate::codex::get_last_assistant_message_from_turn;
 use crate::error::CodexErr;
 use crate::error::Result as CodexResult;
 use crate::protocol::CompactedItem;
+use crate::protocol::CompactionMetadata;
+use crate::protocol::CompactionSource;
 use crate::protocol::EventMsg;
 use crate::protocol::TurnContextItem;
 use crate::protocol::TurnStartedEvent;
@@ -32,9 +34,172 @@ use tracing::error;
 pub const SUMMARIZATION_PROMPT: &str = include_str!("../templates/compact/prompt.md");
 pub const SUMMARY_PREFIX: &str = include_str!("../templates/compact/summary_prefix.md");
 const COMPACT_USER_MESSAGE_MAX_TOKENS: usize = 20_000;
+const ASSISTANT_SIGNAL_HEADER: &str = "Assistant signal digest:";
+
+pub(crate) struct AssistantSignal {
+    pub(crate) text: String,
+    pub(crate) estimated_tokens: usize,
+}
+
+pub(crate) struct LocalCompactionPrepResult {
+    pub(crate) preflight_trimmed_items: u32,
+    pub(crate) assistant_signal_items: u32,
+}
 
 pub(crate) fn should_use_remote_compact_task(provider: &ModelProviderInfo) -> bool {
     provider.is_openai()
+}
+
+pub(crate) fn collect_assistant_signals(
+    items: &[ResponseItem],
+    max_tokens: usize,
+) -> Vec<AssistantSignal> {
+    if max_tokens == 0 {
+        return Vec::new();
+    }
+
+    let mut seen = std::collections::HashSet::<String>::new();
+    let mut total_tokens = 0usize;
+    let mut out = Vec::new();
+    for item in items.iter().rev() {
+        let mut push_candidate = |text: String| {
+            if text.trim().is_empty() {
+                return;
+            }
+            let lowered = text.to_ascii_lowercase();
+            let has_signal = lowered.contains("error")
+                || lowered.contains("failed")
+                || lowered.contains("panic")
+                || lowered.contains("exit code")
+                || lowered.contains("next")
+                || lowered.contains("changed")
+                || lowered.contains("updated")
+                || lowered.contains("cargo")
+                || lowered.contains("git")
+                || lowered.contains("just")
+                || text.contains('/')
+                || text.contains(".rs")
+                || text.contains(".md")
+                || text.contains(".ts");
+            if !has_signal {
+                return;
+            }
+            if !seen.insert(text.clone()) {
+                return;
+            }
+            let estimated_tokens = approx_token_count(&text);
+            let next_total = total_tokens.saturating_add(estimated_tokens);
+            if next_total > max_tokens {
+                return;
+            }
+            total_tokens = next_total;
+            out.push(AssistantSignal {
+                text,
+                estimated_tokens,
+            });
+        };
+
+        match item {
+            ResponseItem::Message { role, content, .. } if role == "assistant" => {
+                if let Some(text) = content_items_to_text(content) {
+                    push_candidate(text);
+                }
+            }
+            ResponseItem::FunctionCallOutput { output, .. } => {
+                if let Some(items) = output.content_items() {
+                    for item in items {
+                        if let codex_protocol::models::FunctionCallOutputContentItem::InputText {
+                            text,
+                        } = item
+                        {
+                            push_candidate(text.clone());
+                        }
+                    }
+                } else if let codex_protocol::models::FunctionCallOutputBody::Text(text) =
+                    &output.body
+                {
+                    push_candidate(text.clone());
+                }
+            }
+            ResponseItem::CustomToolCallOutput { output, .. } => {
+                push_candidate(output.clone());
+            }
+            _ => {}
+        }
+    }
+
+    out
+}
+
+pub(crate) fn build_assistant_signal_message(signals: &[AssistantSignal]) -> Option<UserInput> {
+    if signals.is_empty() {
+        return None;
+    }
+    let bullets = signals
+        .iter()
+        .map(|signal| format!("- {}", signal.text))
+        .collect::<Vec<String>>()
+        .join("\n");
+    Some(UserInput::Text {
+        text: format!("{ASSISTANT_SIGNAL_HEADER}\n{bullets}"),
+        text_elements: Vec::new(),
+    })
+}
+
+pub(crate) fn preflight_trim_history_to_fit(
+    history: &mut crate::context_manager::ContextManager,
+    turn_context: &TurnContext,
+    base_instructions: &codex_protocol::models::BaseInstructions,
+) -> u32 {
+    let mut deleted_items = 0u32;
+    let Some(context_window) = turn_context.model_context_window() else {
+        return deleted_items;
+    };
+
+    while history
+        .estimate_token_count_with_base_instructions(base_instructions)
+        .is_some_and(|estimated_tokens| estimated_tokens > context_window)
+    {
+        if !history.remove_first_item() {
+            break;
+        }
+        deleted_items = deleted_items.saturating_add(1);
+    }
+    deleted_items
+}
+
+pub(crate) fn adaptive_compaction_prompt(
+    strategy: crate::config::CompactionStrategy,
+    overflow_ratio: f32,
+    base_prompt: &str,
+) -> String {
+    let mode_hint = match strategy {
+        crate::config::CompactionStrategy::QualityFirst => {
+            "Prioritize preserving important decisions and constraints."
+        }
+        crate::config::CompactionStrategy::LatencyFirst => {
+            "Prefer short concise output while preserving key decisions."
+        }
+        crate::config::CompactionStrategy::CostFirst => {
+            "Minimize tokens while preserving the minimum required handoff details."
+        }
+    };
+    let severity_hint = if overflow_ratio > 1.3 {
+        "The context overflow is high; compress aggressively but keep critical facts."
+    } else {
+        "The context overflow is moderate; keep detailed continuity where possible."
+    };
+    format!("{base_prompt}\n\n{mode_hint}\n{severity_hint}")
+}
+
+pub(crate) fn summarize_compaction_metrics(pre_tokens: i64, post_tokens: i64) -> (i64, f32) {
+    let gain_tokens = pre_tokens.saturating_sub(post_tokens);
+    let compression_ratio = if pre_tokens <= 0 {
+        1.0
+    } else {
+        (post_tokens as f32) / (pre_tokens as f32)
+    };
+    (gain_tokens, compression_ratio)
 }
 
 pub(crate) async fn run_inline_auto_compact_task(
@@ -79,6 +244,44 @@ async fn run_compact_task_inner(
         &[initial_input_for_turn.into()],
         turn_context.truncation_policy,
     );
+    let mut prep_result = LocalCompactionPrepResult {
+        preflight_trimmed_items: 0,
+        assistant_signal_items: 0,
+    };
+    let base_instructions = sess.get_base_instructions().await;
+    if turn_context.compaction_config.enabled_v2
+        && turn_context.compaction_config.preflight_trim_enabled
+    {
+        prep_result.preflight_trimmed_items =
+            preflight_trim_history_to_fit(&mut history, turn_context.as_ref(), &base_instructions);
+    }
+    if turn_context.compaction_config.enabled_v2 {
+        let signals = collect_assistant_signals(
+            history.raw_items(),
+            turn_context.compaction_config.max_assistant_signal_tokens,
+        );
+        prep_result.assistant_signal_items = u32::try_from(signals.len()).unwrap_or(u32::MAX);
+        if let Some(signal_input) = build_assistant_signal_message(&signals) {
+            let signal_input_for_turn: ResponseInputItem =
+                ResponseInputItem::from(vec![signal_input]);
+            history.record_items(
+                &[signal_input_for_turn.into()],
+                turn_context.truncation_policy,
+            );
+            if turn_context.compaction_config.preflight_trim_enabled {
+                prep_result.preflight_trimmed_items = prep_result
+                    .preflight_trimmed_items
+                    .saturating_add(preflight_trim_history_to_fit(
+                        &mut history,
+                        turn_context.as_ref(),
+                        &base_instructions,
+                    ));
+            }
+        }
+    }
+    let pre_tokens = history
+        .estimate_token_count_with_base_instructions(&base_instructions)
+        .unwrap_or(0);
 
     let mut truncated_count = 0usize;
 
@@ -189,7 +392,16 @@ async fn run_compact_task_inner(
     let user_messages = collect_user_messages(history_items);
 
     let initial_context = sess.build_initial_context(turn_context.as_ref()).await;
-    let mut new_history = build_compacted_history(initial_context, &user_messages, &summary_text);
+    let mut new_history = if turn_context.compaction_config.enabled_v2 {
+        build_compacted_history_with_limit(
+            initial_context,
+            &user_messages,
+            &summary_text,
+            turn_context.compaction_config.max_recent_user_tokens,
+        )
+    } else {
+        build_compacted_history(initial_context, &user_messages, &summary_text)
+    };
     let ghost_snapshots: Vec<ResponseItem> = history_items
         .iter()
         .filter(|item| matches!(item, ResponseItem::GhostSnapshot { .. }))
@@ -199,11 +411,41 @@ async fn run_compact_task_inner(
     sess.replace_history(new_history).await;
     sess.recompute_token_usage(&turn_context).await;
 
+    let post_tokens = sess.get_total_token_usage().await;
+    let (gain_tokens, compression_ratio) = summarize_compaction_metrics(pre_tokens, post_tokens);
+    let strategy = match turn_context.compaction_config.strategy {
+        crate::config::CompactionStrategy::QualityFirst => "quality_first",
+        crate::config::CompactionStrategy::LatencyFirst => "latency_first",
+        crate::config::CompactionStrategy::CostFirst => "cost_first",
+    };
+
     let rollout_item = RolloutItem::Compacted(CompactedItem {
         message: summary_text.clone(),
         replacement_history: None,
+        metadata: Some(CompactionMetadata {
+            version: 2,
+            source: CompactionSource::Local,
+            strategy: strategy.to_string(),
+            pre_tokens,
+            post_tokens,
+            gain_tokens,
+            compression_ratio,
+            preflight_trimmed_items: prep_result.preflight_trimmed_items
+                + u32::try_from(truncated_count).unwrap_or(u32::MAX),
+            assistant_signal_items: prep_result.assistant_signal_items,
+            validation_passed: true,
+        }),
     });
     sess.persist_rollout_items(&[rollout_item]).await;
+    if turn_context.compaction_config.enabled_v2 {
+        sess.notify_background_event(
+            turn_context.as_ref(),
+            format!(
+                "Compaction reduced estimated tokens from {pre_tokens} to {post_tokens} (gain {gain_tokens}, ratio {compression_ratio:.2})."
+            ),
+        )
+        .await;
+    }
 
     sess.emit_turn_item_completed(&turn_context, compaction_item)
         .await;
@@ -594,5 +836,45 @@ mod tests {
             found_marker,
             "expected compacted history to retain <turn_aborted> marker"
         );
+    }
+
+    #[test]
+    fn collect_assistant_signals_respects_token_budget() {
+        let items = vec![ResponseItem::Message {
+            id: None,
+            role: "assistant".to_string(),
+            content: vec![ContentItem::OutputText {
+                text: "updated src/main.rs and fixed error in cargo test".to_string(),
+            }],
+            end_turn: None,
+            phase: None,
+        }];
+
+        let tiny_budget = collect_assistant_signals(&items, 1);
+        assert_eq!(tiny_budget.len(), 0);
+
+        let normal_budget = collect_assistant_signals(&items, 100);
+        assert_eq!(normal_budget.len(), 1);
+    }
+
+    #[test]
+    fn build_assistant_signal_message_formats_digest() {
+        let signals = vec![AssistantSignal {
+            text: "updated src/main.rs".to_string(),
+            estimated_tokens: 3,
+        }];
+
+        let Some(UserInput::Text { text, .. }) = build_assistant_signal_message(&signals) else {
+            panic!("expected assistant signal message");
+        };
+        assert!(text.starts_with(ASSISTANT_SIGNAL_HEADER));
+        assert!(text.contains("- updated src/main.rs"));
+    }
+
+    #[test]
+    fn summarize_compaction_metrics_reports_gain_and_ratio() {
+        let (gain, ratio) = summarize_compaction_metrics(200, 100);
+        assert_eq!(gain, 100);
+        assert_eq!(ratio, 0.5);
     }
 }

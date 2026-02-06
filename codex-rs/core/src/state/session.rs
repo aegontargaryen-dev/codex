@@ -11,6 +11,16 @@ use crate::protocol::TokenUsage;
 use crate::protocol::TokenUsageInfo;
 use crate::truncate::TruncationPolicy;
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AutoCompactionState {
+    pub(crate) turn_index: u64,
+    pub(crate) active_turn_id: Option<String>,
+    pub(crate) auto_compactions_this_turn: u32,
+    pub(crate) last_auto_compact_turn_index: Option<u64>,
+    pub(crate) last_pre_tokens: Option<i64>,
+    pub(crate) last_post_tokens: Option<i64>,
+}
+
 /// Persistent, session-scoped state previously stored directly on `Session`.
 pub(crate) struct SessionState {
     pub(crate) session_configuration: SessionConfiguration,
@@ -26,6 +36,7 @@ pub(crate) struct SessionState {
     pub(crate) initial_context_seeded: bool,
     /// Previous rollout model for one-shot model-switch handling on first turn after resume.
     pub(crate) pending_resume_previous_model: Option<String>,
+    pub(crate) auto_compaction_state: AutoCompactionState,
 }
 
 impl SessionState {
@@ -41,6 +52,7 @@ impl SessionState {
             mcp_dependency_prompted: HashSet::new(),
             initial_context_seeded: false,
             pending_resume_previous_model: None,
+            auto_compaction_state: AutoCompactionState::default(),
         }
     }
 
@@ -127,6 +139,79 @@ impl SessionState {
 
     pub(crate) fn dependency_env(&self) -> HashMap<String, String> {
         self.dependency_env.clone()
+    }
+
+    pub(crate) fn begin_turn_for_compaction(&mut self, turn_id: &str) {
+        self.auto_compaction_state.turn_index =
+            self.auto_compaction_state.turn_index.saturating_add(1);
+        if self.auto_compaction_state.active_turn_id.as_deref() != Some(turn_id) {
+            self.auto_compaction_state.active_turn_id = Some(turn_id.to_string());
+            self.auto_compaction_state.auto_compactions_this_turn = 0;
+        }
+    }
+
+    pub(crate) fn note_auto_compaction_attempt(&mut self, pre_tokens: i64) {
+        self.auto_compaction_state.auto_compactions_this_turn = self
+            .auto_compaction_state
+            .auto_compactions_this_turn
+            .saturating_add(1);
+        self.auto_compaction_state.last_auto_compact_turn_index =
+            Some(self.auto_compaction_state.turn_index);
+        self.auto_compaction_state.last_pre_tokens = Some(pre_tokens);
+    }
+
+    pub(crate) fn note_auto_compaction_result(&mut self, post_tokens: i64) {
+        self.auto_compaction_state.last_post_tokens = Some(post_tokens);
+    }
+
+    pub(crate) fn can_auto_compact_now(
+        &self,
+        turn_id: &str,
+        total_tokens: i64,
+        auto_compact_limit: i64,
+        low_watermark_ratio: f32,
+        cooldown_turns: u32,
+        max_compactions_per_turn: u32,
+        min_gain_tokens: i64,
+    ) -> bool {
+        if total_tokens < auto_compact_limit {
+            return false;
+        }
+
+        if self.auto_compaction_state.auto_compactions_this_turn >= max_compactions_per_turn {
+            return false;
+        }
+
+        if let Some(last_turn) = self.auto_compaction_state.last_auto_compact_turn_index {
+            let since_last = self
+                .auto_compaction_state
+                .turn_index
+                .saturating_sub(last_turn);
+            let same_turn = self.auto_compaction_state.active_turn_id.as_deref() == Some(turn_id);
+            if !same_turn && since_last < u64::from(cooldown_turns) {
+                return false;
+            }
+        }
+
+        if let (Some(pre), Some(post)) = (
+            self.auto_compaction_state.last_pre_tokens,
+            self.auto_compaction_state.last_post_tokens,
+        ) && self.auto_compaction_state.active_turn_id.as_deref() == Some(turn_id)
+        {
+            let gain = pre.saturating_sub(post);
+            if gain < min_gain_tokens {
+                return false;
+            }
+        }
+
+        if let Some(last_post) = self.auto_compaction_state.last_post_tokens {
+            let low_watermark = ((auto_compact_limit as f32) * low_watermark_ratio) as i64;
+            if last_post < low_watermark {
+                return false;
+            }
+        }
+
+        true
     }
 }
 
